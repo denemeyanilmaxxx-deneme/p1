@@ -1,0 +1,348 @@
+//@version=6
+// ============================================================================
+// p1_tv — p1 hacim profili + POC indikatörünün TradingView ikizi (yalnız BIST spot)
+// Copyright (c) 2026 deneme-yanilma
+// SPDX-License-Identifier: MIT  (lisans metni: deponun LICENSE dosyası)
+// Kod «olduğu gibi» sağlanır; yatırım tavsiyesi değildir.
+// Kurulum, parametreler ve işleyiş: p1_elkitabi.docx (G bölümü)
+// ============================================================================
+indicator("p1_tv", shorttitle = "p1_tv", overlay = true, max_boxes_count = 500, max_labels_count = 500, max_lines_count = 500, max_polylines_count = 5)
+
+const string GP = "Pencere"
+int  t1          = input.time(0, "Başlangıç (bara tıkla)", confirm = true, group = GP)
+bool bitisSimdi  = input.bool(true, "Bitiş = şimdi", group = GP, tooltip = "Açık: pencere son bara (şimdiye) kadar uzanır — p1'de bitiş boş bırakmakla aynı.")
+int  t2          = input.time(timestamp("31 Dec 2099 00:00 +0300"), "Bitiş (yalnız «Bitiş = şimdi» kapalıyken)", group = GP)
+const string GH = "Profil (p1 ile aynı)"
+int   SatirSayisi = input.int(24, "SatirSayisi", minval = 1, group = GH)
+float PriceStep   = input.float(0.0, "PriceStep (0 = p1 spot tablosu)", minval = 0.0, step = 0.01, group = GH)
+const string GC = "Çizim"
+string CizimTipiS     = input.string("0 Kalın", "CizimTipi", options = ["0 Kalın", "1 DELTA", "2 İnce", "3 DELTA + TOPLAM"], group = GC)
+int    SaydamlikYuzde = input.int(60, "SaydamlikYuzde", minval = 0, maxval = 95, group = GC)
+int    UzunlukOran    = input.int(20, "UzunlukOran (en uzun çubuk = pencere barı × % )", minval = 1, group = GC)
+bool   HistogramGoster = input.bool(true, "HistogramGoster", group = GC)
+bool   OranGoster     = input.bool(true, "OranGoster (satır yüzdeleri, histogramın solunda)", group = GC)
+float  OranKaydir     = input.float(0.0, "OranKaydir (satır yüksekliği cinsinden, + yukarı)", step = 0.5, group = GC)
+const string GPOC = "POC"
+bool  PocGoster      = input.bool(true, "PocGoster", group = GPOC)
+bool  GelisenPoc     = input.bool(false, "Gelişen POC (basamaklı) — kapalıysa tek düz çizgi", group = GPOC, tooltip = "Uzun pencerede hesap ağırlaşır; varsayılan kapalı.")
+color PocRenk        = input.color(color.white, "PocRenk", group = GPOC)
+int   PocKalinlik    = input.int(2, "PocKalinlik", minval = 1, maxval = 10, group = GPOC)
+bool  PocDegerGoster = input.bool(true, "PocDegerGoster", group = GPOC)
+bool  AdGoster       = input.bool(true, "AdGoster (POC etiketinin başına ad)", group = GPOC)
+const string GE = "Etiketler"
+bool  BilgiEtiketi = input.bool(true, "BilgiEtiketi", group = GE)
+float EtiketKaydir = input.float(0.0, "EtiketKaydir (POC yazısı + bilgi etiketi, satır yüksekliği cinsinden)", step = 0.5, group = GE)
+
+const string ADI       = "p1_tv"
+const int    LTF_LIMIT = 5000
+const int    MAKS_KOVA = 120
+const float  EPS       = 1e-9
+
+if barstate.isfirst and syminfo.type != "stock"
+    runtime.error("p1_tv yalnız SPOT pay (BIST) için yazıldı; bu sembolün türü: " + syminfo.type)
+
+int chartSec = timeframe.in_seconds(timeframe.period)
+
+rEven(float x) =>
+    float fl = math.floor(x)
+    float d  = x - fl
+    float r  = d > 0.5 + EPS ? fl + 1 : d < 0.5 - EPS ? fl : (fl % 2 == 0 ? fl : fl + 1)
+    int(r)
+rAway(float x) =>
+    int(math.floor(x + 0.5 + EPS))
+
+type Aday
+    string       ad
+    array<int>   t
+    array<float> o
+    array<float> h
+    array<float> l
+    array<float> c
+    array<float> v
+    int          ilk   = na
+    bool         tasti = false
+
+yeniAday(string ad) =>
+    Aday.new(ad, array.new_int(), array.new_float(), array.new_float(), array.new_float(), array.new_float(), array.new_float())
+
+pencereIci(int tt) =>
+    tt >= t1 and (bitisSimdi or tt <= t2)
+
+ekle(Aday a, int tt, float oo, float hh, float ll, float cc, float vv, bool sinirli) =>
+    if not na(tt)
+        if na(a.ilk)
+            a.ilk := tt
+        if pencereIci(tt) and not a.tasti
+            a.t.push(tt)
+            a.o.push(oo)
+            a.h.push(hh)
+            a.l.push(ll)
+            a.c.push(cc)
+            a.v.push(vv)
+            if sinirli and a.t.size() >= LTF_LIMIT
+                a.tasti := true
+
+ekleGuncelle(Aday a, int tt, float oo, float hh, float ll, float cc, float vv) =>
+    if not na(tt)
+        int n = a.t.size()
+        bool ayni = n > 0 and a.t.get(n - 1) == tt
+        if ayni
+            a.o.set(n - 1, oo)
+            a.h.set(n - 1, hh)
+            a.l.set(n - 1, ll)
+            a.c.set(n - 1, cc)
+            a.v.set(n - 1, vv)
+        if not ayni
+            ekle(a, tt, oo, hh, ll, cc, vv, true)
+
+isle(Aday a, string tf, int sec) =>
+    if sec < chartSec
+        [tA, oA, hA, lA, cA, vA] = request.security_lower_tf(syminfo.tickerid, tf, [time, open, high, low, close, volume])
+        int m = tA.size()
+        if m > 0
+            for i = 0 to m - 1
+                ekle(a, tA.get(i), oA.get(i), hA.get(i), lA.get(i), cA.get(i), vA.get(i), true)
+    else if sec == chartSec
+        ekle(a, time, open, high, low, close, volume, true)
+    else
+        [tH, oH, hH, lH, cH, vH] = request.security(syminfo.tickerid, tf, [time, open, high, low, close, volume], lookahead = barmerge.lookahead_on)
+        ekleGuncelle(a, tH, oH, hH, lH, cH, vH)
+
+var Aday a1  = yeniAday("Min")
+var Aday a5  = yeniAday("Min5")
+var Aday a15 = yeniAday("Min15")
+var Aday a30 = yeniAday("Min30")
+var Aday a60 = yeniAday("Min60")
+var Aday a240 = yeniAday("Min240")
+var Aday aG  = yeniAday("Day")
+var Aday aCh = yeniAday("Chart")
+
+isle(a1,   "1",   60)
+isle(a5,   "5",   300)
+isle(a15,  "15",  900)
+isle(a30,  "30",  1800)
+isle(a60,  "60",  3600)
+isle(a240, "240", 14400)
+isle(aG,   "1D",  86400)
+ekle(aCh, time, open, high, low, close, volume, false)
+
+var array<int> cT = array.new_int()
+var int wBas = na
+var int wSon = na
+var int oncekiT = na
+if pencereIci(time)
+    if na(wBas)
+        wBas := bar_index
+        oncekiT := time[1]
+    wSon := bar_index
+    cT.push(time)
+
+int barMs = chartSec * 1000
+xT(int k) =>
+    int n = cT.size()
+    k < n ? cT.get(k) : cT.get(n - 1) + (k - n + 1) * barMs
+
+spotAdim(float f) =>
+    f < 20 ? 0.01 : f < 50 ? 0.02 : f < 100 ? 0.05 : f < 250 ? 0.10 : f < 500 ? 0.25 : f < 1000 ? 0.50 : f < 2500 ? 1.00 : 2.50
+
+hacimAraligi(float pmin, float pmax, int n, float tick) =>
+    float aralik = pmax - pmin
+    float sonuc = tick
+    if aralik > 0 and tick > 0 and n >= 1
+        int totalTicks = rAway(aralik / tick)
+        if totalTicks >= 1
+            float rawTpr = totalTicks / n
+            int tprDown = math.max(1, int(math.floor(rawTpr)))
+            int tprUp   = math.max(1, int(math.ceil(rawTpr)))
+            int rowsDown = int(math.ceil(totalTicks / tprDown))
+            int rowsUp   = int(math.ceil(totalTicks / tprUp))
+            int tpr = math.abs(rowsDown - n) <= math.abs(rowsUp - n) ? tprDown : tprUp
+            sonuc := math.max(1, tpr) * tick
+    sonuc
+
+ekleSatir(array<float> rA, array<float> rS, float pmin, float ha, int nR, float fiyat, float alis, float satis) =>
+    int r = int(math.floor((fiyat - pmin) / ha + EPS))
+    r := math.max(0, math.min(nR - 1, r))
+    rA.set(r, rA.get(r) + alis)
+    rS.set(r, rS.get(r) + satis)
+
+pocSatirBul(array<float> rA, array<float> rS, int nR) =>
+    int pr = -1
+    float mx = 0.0
+    for r = 0 to nR - 1
+        float tt = rA.get(r) + rS.get(r)
+        if tt > mx
+            mx := tt
+            pr := r
+    pr
+
+satirFiyat(float pmin, float ha, float step, int r) =>
+    rAway((pmin + (r + 0.5) * ha) / step) * step
+
+alisYuzde(float a, float s) =>
+    float tt = a + s
+    tt <= 0 ? 0 : math.max(0, math.min(100, rAway(100 * a / tt)))
+
+if barstate.islast and not na(wBas)
+    for b in box.all
+        box.delete(b)
+    for l in label.all
+        label.delete(l)
+    for ln in line.all
+        line.delete(ln)
+    for p in polyline.all
+        polyline.delete(p)
+
+    array<Aday> adaylar = array.from(a1, a5, a15, a30, a60, a240, aG)
+    Aday sec = na
+    for a in adaylar
+        if na(sec) and not na(a.ilk) and a.ilk <= t1 and a.t.size() > 0 and not a.tasti
+            sec := a
+    if na(sec)
+        sec := aCh
+
+    int cnt = sec.t.size()
+    if cnt > 0
+        float pmin = 1e12
+        float pmax = -1e12
+        for j = 0 to cnt - 1
+            pmin := math.min(pmin, sec.l.get(j))
+            pmax := math.max(pmax, sec.h.get(j))
+        if pmax > pmin
+            float step = PriceStep > 0 ? PriceStep : spotAdim(close)
+            float ha = hacimAraligi(pmin, pmax, SatirSayisi, step)
+            int nR = math.max(1, math.min(MAKS_KOVA, rEven((pmax - pmin) / ha) + 1))
+            array<float> rA = array.new_float(nR, 0.0)
+            array<float> rS = array.new_float(nR, 0.0)
+            int nCh = cT.size()
+            array<float> pocF = array.new_float(nCh, 0.0)
+            int cb = 0
+            float oncekiPoc = 0.0
+            for j = 0 to cnt - 1
+                int tj = sec.t.get(j)
+                if GelisenPoc
+                    while cb < nCh - 1 and tj >= cT.get(cb + 1)
+                        int pr0 = pocSatirBul(rA, rS, nR)
+                        float pf0 = pr0 >= 0 ? satirFiyat(pmin, ha, step, pr0) : oncekiPoc
+                        pocF.set(cb, pf0)
+                        oncekiPoc := pf0
+                        cb += 1
+                float vv = sec.v.get(j)
+                if vv > 0
+                    float oo = sec.o.get(j)
+                    float cc = sec.c.get(j)
+                    float hh = sec.h.get(j)
+                    float ll = sec.l.get(j)
+                    float onc = j > 0 ? sec.c.get(j - 1) : 0.0
+                    bool alisMi = cc > oo ? true : cc < oo ? false : (onc > 0 and cc > onc) ? true : (onc > 0 and cc < onc) ? false : true
+                    float aT = alisMi ? vv : 0.0
+                    float sT = alisMi ? 0.0 : vv
+                    if hh - ll <= 0
+                        ekleSatir(rA, rS, pmin, ha, nR, cc, aT, sT)
+                    else
+                        int binSayisi = math.max(1, rEven((hh - ll) / step))
+                        float aPer = aT / binSayisi
+                        float sPer = sT / binSayisi
+                        for i = 0 to binSayisi - 1
+                            ekleSatir(rA, rS, pmin, ha, nR, ll + i * step, aPer, sPer)
+            int prF = pocSatirBul(rA, rS, nR)
+            float finalPoc = prF >= 0 ? satirFiyat(pmin, ha, step, prF) : oncekiPoc
+            if GelisenPoc
+                while cb < nCh
+                    pocF.set(cb, finalPoc)
+                    cb += 1
+            float maxTotal = 0.0
+            int dolu = 0
+            for r = 0 to nR - 1
+                float tt = rA.get(r) + rS.get(r)
+                maxTotal := math.max(maxTotal, tt)
+                dolu += tt > 0 ? 1 : 0
+
+            if maxTotal > 0
+                if HistogramGoster
+                    int pencereBar = wSon - wBas + 1
+                    int maxLen = math.max(2, rEven(pencereBar * UzunlukOran / 100.0))
+                    color yesil  = color.new(color.rgb(0, 200, 0), SaydamlikYuzde)
+                    color kirmizi = color.new(color.rgb(220, 40, 40), SaydamlikYuzde)
+                    color yesilKoyu = color.rgb(0, 200, 0)
+                    color kirmiziKoyu = color.rgb(220, 40, 40)
+                    int tip = CizimTipiS == "1 DELTA" ? 1 : CizimTipiS == "2 İnce" ? 2 : CizimTipiS == "3 DELTA + TOPLAM" ? 3 : 0
+                    float bosluk = ha * 0.05
+                    for r = 0 to nR - 1
+                        float a = rA.get(r)
+                        float s = rS.get(r)
+                        float total = a + s
+                        if total > 0
+                            int totalLen = math.max(1, rEven(total / maxTotal * maxLen))
+                            float alt = pmin + r * ha
+                            float ust = alt + ha
+                            float orta = alt + 0.5 * ha
+                            int aPct = alisYuzde(a, s)
+                            bool alisBaskin = a >= s
+                            array<int>   px1 = array.new_int()
+                            array<int>   px2 = array.new_int()
+                            array<color> pcl = array.new<color>()
+                            if tip == 3
+                                int koyuLen = math.max(0, math.min(totalLen, rEven(totalLen * (math.abs(a - s) / total))))
+                                if koyuLen > 0
+                                    px1.push(0)
+                                    px2.push(koyuLen)
+                                    pcl.push(alisBaskin ? yesilKoyu : kirmiziKoyu)
+                                if totalLen - koyuLen > 0
+                                    px1.push(koyuLen)
+                                    px2.push(totalLen)
+                                    pcl.push(alisBaskin ? yesil : kirmizi)
+                            else if tip == 1
+                                px1.push(0)
+                                px2.push(totalLen)
+                                pcl.push(alisBaskin ? yesil : kirmizi)
+                            else
+                                int buyLen = math.max(0, math.min(totalLen, rEven(totalLen * (a / total))))
+                                if buyLen > 0
+                                    px1.push(0)
+                                    px2.push(buyLen)
+                                    pcl.push(yesil)
+                                if totalLen - buyLen > 0
+                                    px1.push(buyLen)
+                                    px2.push(totalLen)
+                                    pcl.push(kirmizi)
+                            int np = px1.size()
+                            if np > 0
+                                for k = 0 to np - 1
+                                    if tip == 2
+                                        line.new(xT(px1.get(k)), orta, xT(px2.get(k)), orta, xloc = xloc.bar_time, color = pcl.get(k), width = 2)
+                                    else
+                                        box.new(xT(px1.get(k)), ust - bosluk, xT(px2.get(k)), alt + bosluk, xloc = xloc.bar_time, border_color = color.new(color.black, 100), bgcolor = pcl.get(k))
+                            if OranGoster
+                                string yazi = (tip == 1 or tip == 3) ? ("%" + str.tostring(alisBaskin ? aPct : 100 - aPct)) : ("%" + str.tostring(aPct) + " %" + str.tostring(100 - aPct))
+                                label.new(na(oncekiT) ? cT.get(0) - barMs : oncekiT, orta + OranKaydir * ha, yazi, xloc = xloc.bar_time, style = label.style_label_right, color = color.new(color.black, 100), textcolor = color.white, size = size.small)
+
+                if PocGoster
+                    if GelisenPoc and nCh > 0
+                        array<chart.point> pts = array.new<chart.point>()
+                        float segVal = pocF.get(0)
+                        pts.push(chart.point.from_time(cT.get(0), segVal))
+                        if nCh > 1
+                            for i = 1 to nCh - 1
+                                float v = pocF.get(i)
+                                if v != segVal and pts.size() < 9990
+                                    pts.push(chart.point.from_time(cT.get(i), segVal))
+                                    pts.push(chart.point.from_time(cT.get(i), v))
+                                    segVal := v
+                        pts.push(chart.point.from_time(xT(math.max(nCh - 1, 1)), segVal))
+                        polyline.new(pts, xloc = xloc.bar_time, line_color = PocRenk, line_width = PocKalinlik)
+                    else
+                        line.new(cT.get(0), finalPoc, xT(math.max(nCh - 1, 1)), finalPoc, xloc = xloc.bar_time, color = PocRenk, width = PocKalinlik)
+                    if PocDegerGoster or AdGoster
+                        string pocYazi = PocDegerGoster ? ("POC " + str.tostring(finalPoc, "#.##")) : ""
+                        if AdGoster
+                            pocYazi := str.length(pocYazi) > 0 ? ADI + " " + pocYazi : ADI
+                        label.new(cT.get(nCh - 1), finalPoc + EtiketKaydir * ha, pocYazi, xloc = xloc.bar_time, style = label.style_label_left, color = color.new(color.black, 100), textcolor = PocRenk, size = size.normal)
+
+                if BilgiEtiketi
+                    string basT = str.format_time(cT.get(0), "dd/MM/yyyy", "Europe/Istanbul")
+                    string bitT = bitisSimdi ? "şimdi" : str.format_time(t2, "dd/MM/yyyy HH:mm", "Europe/Istanbul")
+                    string bilgi = str.tostring(dolu) + "/" + str.tostring(nR) + " satır | " + sec.ad + " " + str.tostring(cnt) + "bar | " + basT + " -> " + bitT
+                    if PriceStep <= 0 and math.abs(syminfo.mintick - step) > EPS
+                        bilgi += " | adım " + str.tostring(step) + " ≠ TV mintick " + str.tostring(syminfo.mintick)
+                    label.new(cT.get(0), pmin + (nR + 1) * ha + EtiketKaydir * ha, bilgi, xloc = xloc.bar_time, style = label.style_label_left, color = color.new(color.black, 100), textcolor = color.white, size = size.small)
